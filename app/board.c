@@ -1,4 +1,5 @@
 #include "board.h"
+#include "current_adc.h"
 #include "motor.h"
 #include "cy_project.h"
 #include "gpio/cy_gpio.h"
@@ -31,7 +32,7 @@ static const Phase phases[] = {
 /* Indices advance the stator field by +60 electrical degrees from U+ V-. */
 static const uint8_t drive_pair[6][2] = {{0,1}, {0,2}, {1,2}, {1,0}, {2,0}, {2,1}};
 static unsigned active_vector = 6, active_duty;
-static uint32_t pwm_counts;
+static uint32_t pwm_counts, peri_hz;
 
 /* CM4 IAR Watch: counts since reset and the last complete 16-bit SPI replies. */
 static volatile struct {
@@ -40,7 +41,7 @@ static volatile struct {
     bool errfl_received;
 } encoder_diag;
 
-void bridge_off(void)
+static void disable_gates(void)
 {
     /* High-side GPIO latches always contain zero. Remove the PWM route first. */
     for (unsigned i = 0; i < 3; ++i) {
@@ -51,6 +52,14 @@ void bridge_off(void)
     __DSB();
     active_vector = 6;
     active_duty = 0;
+}
+
+void bridge_off(void)
+{
+    bool was_driving = active_vector != 6;
+    if (was_driving) current_adc_pause();
+    disable_gates();
+    if (was_driving) current_adc_start(NULL, 0, 0, 0);
 }
 
 void bridge_drive(unsigned vector, unsigned duty)
@@ -64,7 +73,8 @@ void bridge_drive(unsigned vector, unsigned duty)
     bool starting = active_vector == 6;
     const Phase *source = &phases[drive_pair[vector][0]];
     const Phase *sink = &phases[drive_pair[vector][1]];
-    bridge_off();
+    current_adc_pause();
+    disable_gates();
     Cy_SysLib_DelayUs(BRIDGE_BLANK_US);
     if (starting) {
         /* Charge the source bootstrap with only one low-side MOSFET on. */
@@ -73,12 +83,13 @@ void bridge_drive(unsigned vector, unsigned duty)
         Cy_GPIO_Clr(source->port, source->low);
         Cy_SysLib_DelayUs(BRIDGE_BLANK_US);
     }
-    Cy_Tcpwm_Pwm_SetCompare0(source->counter, (pwm_counts * duty + 500u) / 1000u);
+    uint32_t on_counts = (pwm_counts * duty + 500u) / 1000u;
+    Cy_Tcpwm_Pwm_SetCompare0(source->counter, on_counts);
     Cy_Tcpwm_Pwm_SetCounter(source->counter, 0);
     Cy_GPIO_Set(sink->port, sink->low);
     Cy_GPIO_SetHSIOM(source->port, source->high, source->pwm_mux);
     Cy_Tcpwm_Pwm_Enable(source->counter);
-    Cy_Tcpwm_TriggerStart(source->counter);
+    current_adc_start(source->counter, on_counts, vector + 1u, duty);
     active_vector = vector;
     active_duty = duty;
 }
@@ -127,7 +138,6 @@ bool board_init(void)
         Cy_SCB_SPI_Init(SCB3, &spi, NULL) != CY_SCB_SPI_SUCCESS) return false;
     Cy_SCB_SPI_Enable(SCB3);
 
-    uint32_t peri_hz;
     if (Cy_SysClk_GetClkPeriFrequency(&peri_hz) != CY_SYSCLK_SUCCESS ||
         Cy_SysClk_PeriphSetDivider(CY_SYSCLK_DIV_16_BIT, 0, 0) != CY_SYSCLK_SUCCESS ||
         Cy_SysClk_PeriphEnableDivider(CY_SYSCLK_DIV_16_BIT, 0) != CY_SYSCLK_SUCCESS) return false;
@@ -145,6 +155,12 @@ bool board_init(void)
             Cy_Tcpwm_Pwm_Init(phases[i].counter, &pwm) != CY_RET_SUCCESS) return false;
     }
     return true;
+}
+
+bool board_current_init(void)
+{
+    bridge_off();
+    return current_adc_init(peri_hz, pwm_counts);
 }
 
 /* The AS5047P returns the previous command's reply. Each word needs a CSn rising edge. */
@@ -226,9 +242,8 @@ int board_uart_get(void)
     return (int)(Cy_SCB_UART_Get(SCB5) & 0xFFu);
 }
 
-void board_uart_send(char *frame, size_t length)
+bool board_uart_send(char *frame, size_t length)
 {
-    if (length <= Cy_SCB_GetFifoSize(SCB5) - Cy_SCB_UART_GetNumInTxFifo(SCB5)) {
-        (void)Cy_SCB_UART_PutArray(SCB5, frame, length);
-    }
+    if (length > Cy_SCB_GetFifoSize(SCB5) - Cy_SCB_UART_GetNumInTxFifo(SCB5)) return false;
+    return Cy_SCB_UART_PutArray(SCB5, frame, length) == length;
 }

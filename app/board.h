@@ -6,10 +6,13 @@
 #include <stdint.h>
 
 bool board_init(void);
+bool board_current_init(void);
+bool board_current_fresh(void);
+unsigned board_cycles_per_us(void);
 void bridge_off(void);
 void bridge_drive(unsigned vector, unsigned duty_permille);
 bool encoder_read(uint16_t *angle);
 int board_uart_get(void);
-void board_uart_send(char *frame, size_t length);
+bool board_uart_send(char *frame, size_t length);
 
 #endif

@@ -1171,6 +1171,18 @@
       <name>$PROJ_DIR$\..\app\board.h</name>
     </file>
     <file>
+      <name>$PROJ_DIR$\..\app\current_adc.c</name>
+    </file>
+    <file>
+      <name>$PROJ_DIR$\..\app\current_adc.h</name>
+    </file>
+    <file>
+      <name>$PROJ_DIR$\..\app\current.c</name>
+    </file>
+    <file>
+      <name>$PROJ_DIR$\..\app\current.h</name>
+    </file>
+    <file>
       <name>$PROJ_DIR$\..\app\motor.c</name>
     </file>
     <file>

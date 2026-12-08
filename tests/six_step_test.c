@@ -2,9 +2,11 @@
 #include "board.h"
 #include "cal_store.h"
 #include "console.h"
+#include "current.h"
 #include "motor.h"
 #include "work_flash.h"
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,9 +18,11 @@ typedef struct {
 static Sector flash[2];
 static int writes_left = -1, io_fault_slot = -1;
 static unsigned erase_count, vector = 6, duty;
-static char report[64];
+static char report[80];
+static bool uart_full;
 static uint32_t tick;
 
+unsigned board_cycles_per_us(void) { return 160u; }
 void bridge_off(void) { vector = 6; duty = 0; }
 void bridge_drive(unsigned v, unsigned d)
 {
@@ -26,11 +30,13 @@ void bridge_drive(unsigned v, unsigned d)
     vector = v;
     duty = d;
 }
-void board_uart_send(char *frame, size_t length)
+bool board_uart_send(char *frame, size_t length)
 {
+    if (uart_full) return false;
     assert(length < sizeof(report));
     memcpy(report, frame, length);
     report[length] = '\0';
+    return true;
 }
 
 FlashRead work_flash_read(unsigned slot, unsigned offset, uint32_t *words, unsigned count)
@@ -116,12 +122,16 @@ static void expect_report_code(int state)
     long rpm;
     unsigned v, target, whole, tenth;
     int code, end = -1;
-    assert(sscanf(report, "%*u.%*u,%ld,%u,%d,%u,%u.%u%n",
-                  &rpm, &v, &code, &target, &whole, &tenth, &end) == 6);
+    double iu, iw;
+    long us;
+    assert(sscanf(report, "%*u.%*u,%ld,%u,%d,%u,%u.%u,%lf,%lf,%ld%n",
+                  &rpm, &v, &code, &target, &whole, &tenth, &iu, &iw, &us, &end) == 9);
     MotorTelemetry t = motor_telemetry();
     assert(end >= 0 && !strcmp(report + end, "\r\n") && code == state);
     assert(rpm == t.rpm && target == t.target_rpm && v == t.vector);
     assert(tenth < 10 && whole * 10u + tenth == duty && t.duty_permille == duty);
+    assert(us == -1 && fabs(iu * 1000.0 - current_u_ma(current_latest())) < 0.001 &&
+           fabs(iw * 1000.0 - current_w_ma(current_latest())) < 0.001);
 }
 
 /* One encoder count per three ticks gives a nominal 8.57-degree step about 293 ms
@@ -384,6 +394,60 @@ static void test_speed(int direction)
     printf("PASS speed feedback %+d: feedforward, PI, limits, coasting, load steps, modes and telemetry\n", direction);
 }
 
+static void test_current(void)
+{
+    const unsigned n = CURRENT_ZERO_SAMPLES;
+    assert(!current_set_zero(1594u * n, 2024u * n)); /* Previous 1.29 V fault. */
+    assert(!current_set_zero(2024u * n, 4095u * n));
+    assert(current_set_zero(2023u * n + n / 2u, 2030u * n + n / 2u - 1u));
+    CurrentRaw zero = {2024, 2030}, raw = {2056, 2018};
+    assert(!current_u_ma(zero) && !current_w_ma(zero));
+    assert(current_u_ma(raw) == 259 && current_w_ma(raw) == -97);
+    assert(current_u_ma((CurrentRaw){0, 0}) == -16381);
+    assert(current_w_ma((CurrentRaw){0, 4095}) == 16713);
+    current_record(raw, 1, 0, 0);
+    expect_report_code(MOTOR_READY);
+    assert(strstr(report, ",0.259,-0.097,-1\r\n"));
+
+    /* Capture across a DWT wrap and a 25 us commutation gap. Change both the
+       rotor context and bridge vector; the UART must replay them in order. */
+    command("wave");
+    assert(!current_wave_start());
+    const uint32_t start = UINT32_MAX - 3600u;
+    for (unsigned i = 0; i < CURRENT_WAVE_SAMPLES; ++i) {
+        unsigned us = 50u * i + (i >= 20 ? 25u : 0u);
+        MotorTelemetry t = {.state = MOTOR_RUNNING, .rpm = (int)i + 3000};
+        current_publish_motor(t);
+        current_record((i & 1u) ? raw : zero, start + us * 160u, i % 6u + 1u, 200);
+        assert(current_wave_ready() == (i + 1u == CURRENT_WAVE_SAMPLES));
+    }
+    current_record(zero, 0, 0, 0); /* A full capture cannot be overwritten. */
+    for (unsigned i = 0; i < CURRENT_WAVE_SAMPLES; ++i) {
+        uart_full = true;
+        report[0] = '\0';
+        console_report();
+        assert(!report[0] && current_wave_ready());
+        uart_full = false;
+        console_report();
+        char expected[80];
+        snprintf(expected, sizeof(expected), "0.0,%u,%u,3,0,20.0,%s,%u\r\n",
+                 i + 3000u, i % 6u + 1u, (i & 1u) ? "0.259,-0.097" : "0.000,0.000",
+                 50u * i + (i >= 20 ? 25u : 0u));
+        assert(!strcmp(expected, report));
+    }
+    assert(!current_wave_ready());
+    expect_report_code(MOTOR_READY);
+    command("wave");
+    current_record(raw, 1, 0, 0);
+    command("stop");
+    assert(current_wave_start());  /* Cancel while filling. */
+    for (unsigned i = 0; i < CURRENT_WAVE_SAMPLES; ++i) current_record(zero, i, 2, 200);
+    command("stop");               /* Cancel while ready to transmit. */
+    expect_report_code(MOTOR_READY);
+    assert(!current_wave_ready());
+    puts("PASS dual current zeros, signed scaling, coherent capture, timestamps, UART retries and stop");
+}
+
 int main(void)
 {
     test_flash();
@@ -391,6 +455,7 @@ int main(void)
     test_direction(-1, 23);
     test_speed(1);
     test_speed(-1);
+    test_current();
     puts("All six-step regression checks passed.");
     return 0;
 }
