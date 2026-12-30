@@ -3,8 +3,9 @@
 #include <string.h>
 
 enum { FORMAT, SEQUENCE, DIRECTION, ZERO, CRC, COMMIT, WORD_COUNT };
-/* Changing the motor, angle convention or commutation table requires a new format. */
-#define CAL_FORMAT  (0x52460100u | MOTOR_POLE_PAIRS)
+/* Changing the motor, angle convention or commutation table requires a new format.
+   Version 0x02: R2 board with 15-bit TLE5012B encoder (ENCODER_COUNTS = 32768). */
+#define CAL_FORMAT  (0x52460200u | MOTOR_POLE_PAIRS)
 #define CAL_COMMIT  0x43414C21u
 
 static uint32_t record_crc(const uint32_t words[])

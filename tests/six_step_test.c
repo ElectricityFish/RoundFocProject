@@ -15,7 +15,8 @@ typedef struct {
 } Sector;
 static Sector flash[2];
 static int writes_left = -1, io_fault_slot = -1;
-static unsigned erase_count, vector = 6, duty;
+static unsigned erase_count, vector = 6, duty, driver_reset_count, bus_voltage_mv = 16800;
+static bool driver_fault, driver_reset_succeeds = true;
 static char report[64];
 static uint32_t tick;
 
@@ -26,6 +27,15 @@ void bridge_drive(unsigned v, unsigned d)
     vector = v;
     duty = d;
 }
+bool board_driver_fault(void) { return driver_fault; }
+bool board_driver_reset(void)
+{
+    assert(vector == 6 && !duty);
+    ++driver_reset_count;
+    if (driver_reset_succeeds) driver_fault = false;
+    return !driver_fault;
+}
+unsigned board_bus_voltage_mv(void) { return bus_voltage_mv; }
 void board_uart_send(char *frame, size_t length)
 {
     assert(length < sizeof(report));
@@ -69,7 +79,7 @@ static void expect_cal(Calibration expected)
 
 static void test_flash(void)
 {
-    Calibration first = {123, 1}, second = {15990, -1}, third = {833, 1};
+    Calibration first = {123, 1}, second = {31980, -1}, third = {833, 1};
     memset(flash, 0, sizeof(flash));
     assert(cal_store_load(&third) == CAL_EMPTY);
     writes_left = 2;
@@ -114,21 +124,23 @@ static void expect_report_code(int state)
 {
     console_report();
     long rpm;
-    unsigned v, target, whole, tenth;
+    unsigned v, target, whole, tenth, vbus_whole, vbus_frac;
     int code, end = -1;
-    assert(sscanf(report, "%*u.%*u,%ld,%u,%d,%u,%u.%u%n",
-                  &rpm, &v, &code, &target, &whole, &tenth, &end) == 6);
+    assert(sscanf(report, "%*u.%*u,%ld,%u,%d,%u,%u.%u,%u.%2u%n",
+                  &rpm, &v, &code, &target, &whole, &tenth, &vbus_whole, &vbus_frac, &end) == 8);
     MotorTelemetry t = motor_telemetry();
     assert(end >= 0 && !strcmp(report + end, "\r\n") && code == state);
     assert(rpm == t.rpm && target == t.target_rpm && v == t.vector);
     assert(tenth < 10 && whole * 10u + tenth == duty && t.duty_permille == duty);
+    assert(vbus_frac < 100 && vbus_whole * 100u + vbus_frac == (bus_voltage_mv + 5u) / 10u);
 }
 
-/* One encoder count per three ticks gives a nominal 8.57-degree step about 293 ms
+/* Scaled step per three ticks gives a nominal 8.57-degree step about 293 ms
    to settle, exercising a rotor that takes longer than the old 150 ms dwell. */
 static int simulate_cal(int origin, int direction, unsigned poles)
 {
     int position = origin, field_steps = 0, previous = 0;
+    const int step_size = ENCODER_COUNTS / 16384;
     const unsigned sweep_ticks = CAL_ALIGN_TICKS + 12u * CAL_STEP_TICKS;
     command("cal");
     assert(motor_telemetry().state == MOTOR_CALIBRATING);
@@ -140,8 +152,11 @@ static int simulate_cal(int origin, int direction, unsigned poles)
             previous = (int)vector;
         }
         int target = origin + direction * (field_steps * ENCODER_COUNTS) / (6 * (int)poles);
-        if (i % 3u == 0 && position != target)
-            position += target > position ? 1 : -1;
+        if (i % 3u == 0 && position != target) {
+            int diff = target - position;
+            if (abs(diff) <= step_size) position = target;
+            else position += diff > 0 ? step_size : -step_size;
+        }
         sample(position);
     }
     assert(vector == 6);
@@ -180,14 +195,15 @@ static void test_direction(int direction, int origin)
     sample(position);
     assert(motor_telemetry().state == MOTOR_RUNNING && vector < 6);
     const unsigned before = erase_count;
+    const int tick_step = ENCODER_COUNTS / 1024;
     for (int turn = 0; turn < 64; ++turn) {
         unsigned changes = 0, previous = vector;
-        for (int i = 0; i < ENCODER_COUNTS / 16; ++i) {
-            position += direction * 16;
+        for (int i = 0; i < 1024; ++i) {
+            position += direction * tick_step;
             sample(position);
             int rotor = wrap(direction * MOTOR_POLE_PAIRS * (position - origin));
             int lead = wrap((int)(vector * ENCODER_COUNTS / 6u) - rotor);
-            assert(lead >= ENCODER_COUNTS / 6 - 10 && lead <= ENCODER_COUNTS / 3 + 10);
+            assert(lead >= ENCODER_COUNTS / 6 - 20 && lead <= ENCODER_COUNTS / 3 + 20);
             if (vector != previous) {
                 assert(vector == (previous + 1) % 6);
                 previous = vector;
@@ -198,7 +214,7 @@ static void test_direction(int direction, int origin)
     }
     command("run 70");
     for (unsigned i = 0; i < TICKS_MS(1300); ++i) { /* 5% to 70% at 0.1% per 2 ms */
-        position += direction * 16;
+        position += direction * tick_step;
         sample(position);
     }
     assert(motor_telemetry().state == MOTOR_RUNNING && duty == 700);
@@ -214,7 +230,7 @@ static void test_direction(int direction, int origin)
 
     command("cal");
     for (unsigned i = 0; i < CAL_RAMP_TICKS / 2u; ++i) sample(position);
-    assert(vector == 0 && duty > 1u && duty < CAL_DUTY_PERMILLE);
+    assert(vector == 0 && duty > 10u && duty < CAL_DUTY_PERMILLE);
     command("stop");
     assert(!duty && erase_count == before);
     expect_cal(cal);
@@ -384,13 +400,80 @@ static void test_speed(int direction)
     printf("PASS speed feedback %+d: feedforward, PI, limits, coasting, load steps, modes and telemetry\n", direction);
 }
 
+static void test_driver_fault(void)
+{
+    memset(flash, 0, sizeof(flash));
+    driver_fault = false;
+    driver_reset_succeeds = true;
+    driver_reset_count = 0;
+    Calibration cal = {0, 1};
+    assert(cal_store_save(&cal));
+    motor_init();
+    sample(0);
+    assert(motor_telemetry().state == MOTOR_READY);
+
+    /* Standby fault blocks commands and surfaces as -8 until cleared via stop. */
+    driver_fault = true;
+    expect_report_code(MOTOR_DRIVER_FAULT);
+    command("run 10");
+    assert(!duty && vector == 6 && motor_telemetry().state == MOTOR_DRIVER_FAULT);
+    command("cal");
+    assert(!duty && vector == 6 && motor_telemetry().state == MOTOR_DRIVER_FAULT);
+    command("speed 3000");
+    assert(!duty && vector == 6 && motor_telemetry().state == MOTOR_DRIVER_FAULT);
+
+    /* Persistent hardware fault keeps -8 even after stop attempts a reset. */
+    driver_reset_succeeds = false;
+    command("stop");
+    assert(driver_reset_count == 1u && motor_telemetry().state == MOTOR_DRIVER_FAULT);
+    expect_report_code(MOTOR_DRIVER_FAULT);
+
+    /* Clearing the fault allows stop to reset DRV8328A and return to READY. */
+    driver_reset_succeeds = true;
+    bus_voltage_mv = 16846; /* Verify I6 centivolt rounding (16.85 V) and 0.00 V formatting. */
+    command("stop");
+    assert(driver_reset_count == 2u && !driver_fault && motor_telemetry().state == MOTOR_READY);
+    expect_report_code(MOTOR_READY);
+    bus_voltage_mv = 0;
+    expect_report_code(MOTOR_READY);
+    bus_voltage_mv = 16800;
+
+    /* Active fault during RUNNING cuts the bridge immediately and latches -8 even if nFAULT self-clears. */
+    command("run 10");
+    sample(0);
+    assert(motor_telemetry().state == MOTOR_RUNNING && vector < 6 && duty > 0);
+    driver_fault = true;
+    sample(0);
+    assert(!duty && vector == 6 && motor_telemetry().state == MOTOR_DRIVER_FAULT);
+    driver_fault = false; /* Simulate auto-recovering PVDD_UV; firmware keeps fault latched. */
+    sample(0);
+    assert(motor_telemetry().state == MOTOR_DRIVER_FAULT);
+    command("run 10");
+    assert(!duty && vector == 6 && motor_telemetry().state == MOTOR_DRIVER_FAULT);
+    command("stop");
+    assert(driver_reset_count == 2u && motor_telemetry().state == MOTOR_READY);
+
+    /* Active fault during CALIBRATING aborts immediately without touching Flash. */
+    const unsigned before = erase_count;
+    command("cal");
+    sample(0);
+    assert(motor_telemetry().state == MOTOR_CALIBRATING && vector < 6);
+    driver_fault = true;
+    sample(0);
+    assert(!duty && vector == 6 && motor_telemetry().state == MOTOR_DRIVER_FAULT && erase_count == before);
+    command("stop");
+    assert(driver_reset_count == 3u && !driver_fault && motor_telemetry().state == MOTOR_READY);
+    puts("PASS DRV8328A nFAULT detection, command lockout, latching and nSLEEP reset recovery");
+}
+
 int main(void)
 {
     test_flash();
-    test_direction(1, 16372);
+    test_direction(1, ENCODER_COUNTS - 12);
     test_direction(-1, 23);
     test_speed(1);
     test_speed(-1);
+    test_driver_fault();
     puts("All six-step regression checks passed.");
     return 0;
 }

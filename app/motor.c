@@ -7,7 +7,8 @@
 #define STALL_TICKS     TICKS_MS(500)
 #define MECH_STEP       (ENCODER_COUNTS / (6 * MOTOR_POLE_PAIRS))
 #define DUTY_STEP_TICKS TICKS_MS(2)
-#define START_DUTY      50u   /* 5% observed breakaway duty at 16.8 V, no load */
+#define START_DUTY      50u   /* 5% observed breakaway duty at 16.8 V, no load (re-verify on R2) */
+#define CAL_RAMP_START  10u   /* 1.0% = 500 ns at 20 kHz, well above DRV8328 tPW_MIN (45 ns) */
 #define DEFAULT_SPEED_KP_MILLI 14u  /* 0.014 duty percentage points/rpm */
 #define DEFAULT_SPEED_KI_MILLI 14u  /* 0.014 duty percentage points/(rpm*s) */
 
@@ -54,6 +55,9 @@ static void stop_as(MotorState state)
 void motor_stop(void)
 {
     stop_as(calibrated ? MOTOR_READY : MOTOR_NEEDS_CAL);
+    if (board_driver_fault() && !board_driver_reset()) {
+        output.state = MOTOR_DRIVER_FAULT;
+    }
 }
 
 void motor_init(void)
@@ -75,7 +79,8 @@ static bool fresh_angle(uint32_t tick)
 
 bool motor_calibrate(uint32_t tick)
 {
-    if ((output.state != MOTOR_READY && output.state != MOTOR_NEEDS_CAL) || !fresh_angle(tick))
+    if ((output.state != MOTOR_READY && output.state != MOTOR_NEEDS_CAL) ||
+        !fresh_angle(tick) || board_driver_fault())
         return false;
     sweep.start = tick;
     sweep.point = 0;
@@ -87,7 +92,7 @@ bool motor_calibrate(uint32_t tick)
 
 static bool begin_run(uint32_t tick)
 {
-    if (!calibrated || !fresh_angle(tick) ||
+    if (!calibrated || !fresh_angle(tick) || board_driver_fault() ||
         (output.state != MOTOR_READY && output.state != MOTOR_RUNNING)) return false;
     if (output.state != MOTOR_RUNNING) {
         last_motion = ramp_tick = tick;
@@ -222,7 +227,7 @@ static void calibration_sample(uint32_t tick, uint16_t raw)
     uint32_t dwell = point == 0 ? CAL_ALIGN_TICKS : CAL_STEP_TICKS;
     unsigned duty = CAL_DUTY_PERMILLE;
     if (point == 0 && elapsed < CAL_RAMP_TICKS)
-        duty = 1u + (CAL_DUTY_PERMILLE - 1u) * elapsed / CAL_RAMP_TICKS;
+        duty = CAL_RAMP_START + (CAL_DUTY_PERMILLE - CAL_RAMP_START) * elapsed / CAL_RAMP_TICKS;
     drive(cal_vector(point), duty);
 
     if (elapsed < dwell - SETTLED_WINDOW) return;
@@ -290,6 +295,10 @@ static void run_sample(uint32_t tick, uint16_t raw, int delta)
 void motor_sample(uint32_t tick, bool valid, uint16_t raw)
 {
     bool powered = output.state == MOTOR_RUNNING || output.state == MOTOR_CALIBRATING;
+    if (powered && board_driver_fault()) {
+        stop_as(MOTOR_DRIVER_FAULT);
+        powered = false;
+    }
     if (!valid || raw >= ENCODER_COUNTS) {
         if (powered) stop_as(MOTOR_SENSOR_FAULT);
         have_angle = false;
@@ -327,6 +336,9 @@ void motor_sample(uint32_t tick, bool valid, uint16_t raw)
 MotorTelemetry motor_telemetry(void)
 {
     MotorTelemetry snapshot = output;
-    if (!have_angle && snapshot.state >= 0) snapshot.state = MOTOR_SENSOR_FAULT;
+    if (snapshot.state >= 0) {
+        if (board_driver_fault()) snapshot.state = MOTOR_DRIVER_FAULT;
+        else if (!have_angle) snapshot.state = MOTOR_SENSOR_FAULT;
+    }
     return snapshot;
 }

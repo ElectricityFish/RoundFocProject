@@ -6,7 +6,7 @@
 
 /* Initial bench settings for L4225-6S420-A. Duty is in 0.1 percent. */
 #define MOTOR_POLE_PAIRS       7
-#define ENCODER_COUNTS         16384
+#define ENCODER_COUNTS         32768
 #define CONTROL_HZ             4000u
 #define TICKS_MS(ms)           ((ms) * (CONTROL_HZ / 1000u))
 #define CAL_DUTY_PERMILLE      70u
@@ -24,6 +24,7 @@ typedef struct {
 } Calibration;
 
 typedef enum {
+    MOTOR_DRIVER_FAULT = -8,
     MOTOR_TIMING_FAULT = -5, MOTOR_FLASH_FAULT = -4, MOTOR_STALL = -3,
     MOTOR_CAL_FAILED = -2, MOTOR_SENSOR_FAULT = -1, MOTOR_NEEDS_CAL = 0,
     MOTOR_READY = 1, MOTOR_CALIBRATING = 2, MOTOR_RUNNING = 3

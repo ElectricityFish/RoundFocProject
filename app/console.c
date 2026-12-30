@@ -91,11 +91,13 @@ void console_report(void)
     MotorTelemetry t = motor_telemetry();
     /* Truncate at 359.9 rather than round a valid last encoder count to 360.0. */
     unsigned angle10 = (unsigned)((uint32_t)t.raw_angle * 3600u / ENCODER_COUNTS);
-    char frame[48];
+    unsigned vbus100 = (board_bus_voltage_mv() + 5u) / 10u;
+    char frame[64];
     int state = rejected && t.state >= 0 ? -6 : (int)t.state;
     rejected = false;
-    int n = snprintf(frame, sizeof(frame), "%u.%u,%ld,%u,%d,%u,%u.%u\r\n",
+    int n = snprintf(frame, sizeof(frame), "%u.%u,%ld,%u,%d,%u,%u.%u,%u.%02u\r\n",
                      angle10 / 10u, angle10 % 10u, (long)t.rpm, (unsigned)t.vector, state,
-                     t.target_rpm, t.duty_permille / 10u, t.duty_permille % 10u);
+                     t.target_rpm, t.duty_permille / 10u, t.duty_permille % 10u,
+                     vbus100 / 100u, vbus100 % 100u);
     if (n > 0 && (size_t)n < sizeof(frame)) board_uart_send(frame, (size_t)n);
 }
